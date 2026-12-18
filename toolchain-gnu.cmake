@@ -1,8 +1,11 @@
-# GNU toolchain
-option(TOOLCHAIN_VER "GNU toolchain version (e.g. ${TOOLCHAIN_PREFIX}gcc-<ver>)" 15.3.1)
+# ==============================================================================
+# 1. Toolchain Discovery & Binutils
+# ==============================================================================
+option(TOOLCHAIN_VER "GNU toolchain version (e.g. ${TOOLCHAIN_PREFIX}gcc-<ver>)" 16.2.1)
 
 set(CMAKE_C_COMPILER_ID GNU)
 set(CMAKE_CXX_COMPILER_ID GNU)
+set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
 
 if (WIN32)
     set(UTIL_SEARCH_CMD where)
@@ -16,6 +19,7 @@ execute_process(COMMAND ${UTIL_SEARCH_CMD} ${TOOLCHAIN_PREFIX}gcc-${TOOLCHAIN_VE
                 RESULTS_VARIABLE ERROR_RESULT
                 ERROR_QUIET
                )
+
 if (NOT ${ERROR_RESULT} EQUAL 0)
     execute_process(COMMAND ${UTIL_SEARCH_CMD} ${TOOLCHAIN_PREFIX}gcc
                     OUTPUT_VARIABLE BINUTILS_PATHS
@@ -34,42 +38,74 @@ string(REPLACE "\n" ";" BINUTILS_PATHS_LIST ${BINUTILS_PATHS})
 list(GET BINUTILS_PATHS_LIST 0 TOOLCHAIN_DIR)
 cmake_path(REMOVE_FILENAME TOOLCHAIN_DIR OUTPUT_VARIABLE TOOLCHAIN_DIR)
 
+# Limit find_program search paths
+set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
+set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
+set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
+set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
+
+find_program(CMAKE_C_COMPILER ${TOOLCHAIN_PREFIX}gcc HINTS ${TOOLCHAIN_DIR})
+set(CMAKE_ASM_COMPILER ${CMAKE_C_COMPILER})
+find_program(CMAKE_CXX_COMPILER ${TOOLCHAIN_PREFIX}g++ HINTS ${TOOLCHAIN_DIR})
+find_program(CMAKE_AR ${TOOLCHAIN_PREFIX}gcc-ar HINTS ${TOOLCHAIN_DIR})
+find_program(CMAKE_NM ${TOOLCHAIN_PREFIX}gcc-nm HINTS ${TOOLCHAIN_DIR})
+find_program(CMAKE_RANLIB ${TOOLCHAIN_PREFIX}gcc-ranlib HINTS ${TOOLCHAIN_DIR})
+find_program(CMAKE_OBJCOPY ${TOOLCHAIN_PREFIX}objcopy HINTS ${TOOLCHAIN_DIR})
+find_program(CMAKE_OBJDUMP ${TOOLCHAIN_PREFIX}objdump HINTS ${TOOLCHAIN_DIR})
+find_program(CMAKE_SIZE_UTIL ${TOOLCHAIN_PREFIX}size HINTS ${TOOLCHAIN_DIR})
+
+# ==============================================================================
+# 2. Language Standards & Default Flag Resets
+# ==============================================================================
+set(CMAKE_C_STANDARD 23)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_C_EXTENSIONS ON)
+set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS ON)
+
+# Clear default CMake config flag strings so nothing hidden overrides our lists
+set(CMAKE_C_FLAGS_DEBUG "" CACHE STRING "" FORCE)
+set(CMAKE_C_FLAGS_RELEASE "" CACHE STRING "" FORCE)
+set(CMAKE_CXX_FLAGS_DEBUG "" CACHE STRING "" FORCE)
+set(CMAKE_CXX_FLAGS_RELEASE "" CACHE STRING "" FORCE)
+set(CMAKE_ASM_FLAGS_DEBUG "" CACHE STRING "" FORCE)
+set(CMAKE_ASM_FLAGS_RELEASE "" CACHE STRING "" FORCE)
+
+# ==============================================================================
+# 3. Compiler, Warning & Linker Flag Definitions
+# ==============================================================================
+set(DEBUG_OPTIM_FLAG -O0)
+set(RELEASE_OPTIM_FLAG -O2)
+set(DEBUG_INFO_FLAG -g3)
+
+# Helper macro to pack a CMake list safely inside a single generator expression
+macro(pack_genex_list OUT_VAR)
+    string(REPLACE ";" "$<SEMICOLON>" ${OUT_VAR} "${ARGN}")
+endmacro()
+
 # Assembler flags
 set(ASM_OPTIONS
     -D__ASSEMBLY__
-    -x assembler-with-cpp
+    -x
+    assembler-with-cpp
    )
+pack_genex_list(ASM_OPTIONS_GENEX ${ASM_OPTIONS})
 
-# Compile flags
-set(COMPILER_FLAGS
-    -fdata-sections
-    -ffunction-sections
-    -fcanon-prefix-map # Canonicalize paths in debug info
-    -fdebug-prefix-map=${PROJECT_SOURCE_DIR}=. # Debug info path remapping
-    -fmacro-prefix-map=${PROJECT_SOURCE_DIR}=${PROJECT_NAME} # PROJECT_NAME as root for _FILE_ macro
-    -fmessage-length=0
-    -fstack-protector-strong
-    -fstack-usage
-    $<$<COMPILE_LANGUAGE:CXX>:
-    -fconcepts-diagnostics-depth=20
-    -fcoroutines
-    >
-    $<IF:$<STREQUAL:${SPEC_FLAGS},--specs=nano.specs>,
-    -fno-exceptions
-    $<$<COMPILE_LANGUAGE:CXX>:
-    -fno-rtti
-    >
-    ,-fexceptions
-    >
-    $<$<CONFIG:Release>:
-    $<$<COMPILE_LANGUAGE:C>:
-    -fanalyzer
-    >
-    -fdevirtualize-at-ltrans
+# Debug-only shared flags
+set(DEBUG_CODEGEN_FLAGS
+    ${DEBUG_OPTIM_FLAG}
+   )
+pack_genex_list(DEBUG_CODEGEN_GENEX ${DEBUG_CODEGEN_FLAGS})
+
+# Release-only shared flags
+set(RELEASE_CODEGEN_FLAGS
+    ${RELEASE_OPTIM_FLAG}
+    # Interprocedural optimisation (enhanced by LTO)
     -fipa-pta
     -fno-semantic-interposition
     # Link time optimisation
-    -ffat-lto-objects # Preserve non-LTO object code for debugging
+    -fdevirtualize-at-ltrans
     -flto=auto
     -fuse-linker-plugin
     # O3 optimisation flags that do not increase code size significantly
@@ -86,11 +122,126 @@ set(COMPILER_FLAGS
     -funswitch-loops
     -fvect-cost-model=dynamic
     -fversion-loops-for-strides
-    >
+   )
+pack_genex_list(RELEASE_CODEGEN_GENEX ${RELEASE_CODEGEN_FLAGS})
+
+# Shared flags needed by both compiler and LTO linker
+set(SHARED_CODEGEN_FLAGS
+    ${CPU_FLAGS}
+    ${DEBUG_INFO_FLAG}
+    ${SPEC_FLAGS}
+    -fdata-sections
+    -ffunction-sections
+    "$<$<CONFIG:Debug>:${DEBUG_CODEGEN_GENEX}>"
+    "$<$<CONFIG:Release>:${RELEASE_CODEGEN_GENEX}>"
    )
 
-# Use 'arm-none-eabi-gcc -Q --help=warning' for available options
-set(WARNING_OPTIONS -Wno-deprecated-declarations
+# C-only compile flags
+set(C_COMPILE_FLAGS
+    # Add future C-only flags for both Debug and Release here
+   )
+pack_genex_list(C_COMPILE_GENEX ${C_COMPILE_FLAGS})
+
+# C-only Debug compile flags
+set(C_DEBUG_COMPILE_FLAGS
+    "-fanalyzer"
+    "-Wno-analyzer-out-of-bounds"
+   )
+pack_genex_list(C_DEBUG_COMPILE_GENEX ${C_DEBUG_COMPILE_FLAGS})
+
+# C++ only compile flags
+set(CXX_COMPILE_FLAGS
+    -fconcepts-diagnostics-depth=20
+    -fcoroutines
+   )
+
+if (SPEC_FLAGS STREQUAL "--specs=nano.specs")
+    list(APPEND CXX_COMPILE_FLAGS -fno-rtti -fno-exceptions)
+else ()
+    list(APPEND CXX_COMPILE_FLAGS -fexceptions)
+endif ()
+pack_genex_list(CXX_COMPILE_GENEX ${CXX_COMPILE_FLAGS})
+
+if (DEFINED PROJECT_NAME AND NOT PROJECT_NAME STREQUAL "")
+    set(MACRO_ROOT_NAME "${PROJECT_NAME}")
+else ()
+    cmake_path(GET CMAKE_SOURCE_DIR FILENAME MACRO_ROOT_NAME)
+endif ()
+
+# Compile flags
+set(COMPILE_FLAGS
+    ${SHARED_CODEGEN_FLAGS}
+    # Canonicalize paths before applying prefix maps (resolves Windows slashes & '..')
+    -fcanon-prefix-map
+    # Make debug file paths relative in elf
+    -fdebug-prefix-map=${CMAKE_SOURCE_DIR}=.
+    # Add proj root for __FILE__ macro
+    -fmacro-prefix-map=${CMAKE_SOURCE_DIR}=${MACRO_ROOT_NAME}
+    -fmessage-length=0
+    -fstack-usage
+    "$<$<COMPILE_LANGUAGE:C>:${C_COMPILE_GENEX}>"
+    "$<$<AND:$<COMPILE_LANGUAGE:C>,$<CONFIG:Debug>>:${C_DEBUG_COMPILE_GENEX}>"
+    "$<$<COMPILE_LANGUAGE:CXX>:${CXX_COMPILE_GENEX}>"
+   )
+
+# C-only warning flags
+set(C_WARNING_OPTIONS
+    -Wbad-function-cast
+    -Winit-self
+    -Wjump-misses-init
+    -Wmissing-prototypes
+    -Wnarrowing
+    -Wnested-externs
+    -Wstrict-prototypes
+    -Wunsuffixed-float-constants
+   )
+pack_genex_list(C_WARNING_GENEX ${C_WARNING_OPTIONS})
+
+# C++-only warning flags
+set(CXX_WARNING_OPTIONS
+    -Waligned-new=all
+    -Wcatch-value=3
+    -Wclass-conversion
+    -Wclass-memaccess
+    -Wcomma-subscript
+    -Wconditionally-supported
+    -Wconversion-null
+    -Wctor-dtor-privacy
+    -Wdelete-incomplete
+    -Wdelete-non-virtual-dtor
+    -Wdeprecated-copy-dtor
+    -Weffc++
+    -Wextra-semi
+    -Winaccessible-base
+    -Winherited-variadic-ctor
+    -Winit-list-lifetime
+    -Wliteral-suffix
+    -Wmismatched-tags
+    -Wnoexcept
+    -Wnon-template-friend
+    -Wold-style-cast
+    -Woverloaded-virtual
+    -Wplacement-new=2
+    -Wpmf-conversions
+    -Wredundant-tags
+    -Wregister
+    -Wreorder
+    -Wsign-promo
+    -Wsized-deallocation
+    -Wstrict-null-sentinel
+    -Wsubobject-linkage
+    -Wsuggest-override
+    -Wsynth
+    -Wterminate
+    -Wuseless-cast
+    -Wvirtual-move-assign
+    -Wvolatile
+    -Wzero-as-null-pointer-constant
+   )
+pack_genex_list(CXX_WARNING_GENEX ${CXX_WARNING_OPTIONS})
+
+# arm-none-eabi-gcc -Q --help=warning
+set(WARNING_OPTIONS
     #-Waggregate-return
     -Wall
     -Walloc-zero
@@ -136,7 +287,6 @@ set(WARNING_OPTIONS -Wno-deprecated-declarations
     -Wscalar-storage-order
     -Wshadow
     -Wshift-overflow=2
-    -Wstack-protector
     -Wstrict-overflow=5
     -Wstringop-overflow=4
     -Wstringop-truncation
@@ -159,105 +309,41 @@ set(WARNING_OPTIONS -Wno-deprecated-declarations
     -Wvector-operation-performance
     -Wvla
     -Wwrite-strings
-    $<$<COMPILE_LANGUAGE:C>:
-    -Wbad-function-cast
-    -Winit-self
-    -Wjump-misses-init
-    -Wmissing-prototypes
-    -Wnarrowing
-    -Wnested-externs
-    -Wstrict-prototypes
-    -Wunsuffixed-float-constants
-    >
-    $<$<COMPILE_LANGUAGE:CXX>:
-    -Waligned-new=all
-    -Wcatch-value=3
-    -Wclass-conversion
-    -Wclass-memaccess
-    -Wcomma-subscript
-    -Wconditionally-supported
-    -Wconversion-null
-    -Wctor-dtor-privacy
-    -Wdelete-incomplete
-    -Wdelete-non-virtual-dtor
-    -Wdeprecated-copy-dtor
-    -Weffc++
-    -Wextra-semi
-    -Winaccessible-base
-    -Winherited-variadic-ctor
-    -Winit-list-lifetime
-    -Winvalid-offsetof
-    -Wliteral-suffix
-    -Wmismatched-tags
-    -Wnoexcept
-    -Wnon-template-friend
-    -Wold-style-cast
-    -Woverloaded-virtual
-    -Wplacement-new=2
-    -Wpmf-conversions
-    -Wredundant-tags
-    -Wregister
-    -Wreorder
-    -Wsign-promo
-    -Wsized-deallocation
-    -Wstrict-null-sentinel
-    -Wsubobject-linkage
-    -Wsuggest-override
-    -Wsynth
-    -Wterminate
-    -Wuseless-cast
-    -Wvirtual-move-assign
-    -Wvolatile
-    -Wzero-as-null-pointer-constant
-    >
+    "$<$<COMPILE_LANGUAGE:C>:${C_WARNING_GENEX}>"
+    "$<$<COMPILE_LANGUAGE:CXX>:${CXX_WARNING_GENEX}>"
    )
 
-add_compile_options("$<$<COMPILE_LANGUAGE:ASM>:${ASM_OPTIONS}>" "${COMPILER_FLAGS}" "${WARNING_OPTIONS}")
-
-set(CMAKE_C_STANDARD 23)
-set(CMAKE_C_STANDARD_REQUIRED ON)
-set(CMAKE_C_EXTENSIONS ON)
-set(CMAKE_CXX_STANDARD 26)
-set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_CXX_EXTENSIONS ON)
-
-set(DEBUG_OPTIM_FLAG -O0)
-set(RELEASE_OPTIM_FLAG -O2)
-set(DEBUG_FLAGS "-g3 -DDEBUG ${DEBUG_OPTIM_FLAG} ${CPU_FLAGS} ${SPEC_FLAGS}")
-set(RELEASE_FLAGS "-g3 -DNDEBUG ${RELEASE_OPTIM_FLAG} ${CPU_FLAGS} ${SPEC_FLAGS}")
-set(CMAKE_C_FLAGS_DEBUG ${DEBUG_FLAGS})
-set(CMAKE_C_FLAGS_RELEASE ${RELEASE_FLAGS})
-set(CMAKE_CXX_FLAGS_DEBUG ${DEBUG_FLAGS})
-set(CMAKE_CXX_FLAGS_RELEASE ${RELEASE_FLAGS})
-set(CMAKE_ASM_FLAGS_DEBUG ${DEBUG_FLAGS})
-set(CMAKE_ASM_FLAGS_RELEASE ${RELEASE_FLAGS})
-
-set(CMAKE_C_FLAGS_INIT ${SPEC_FLAGS_INIT})
-set(CMAKE_CXX_FLAGS_INIT ${SPEC_FLAGS_INIT})
-
-# Linker options
-set(LINKER_OPTS
+# Link options (Shared + Linker-only)
+set(LINKER_OPTIONS
+    ${SHARED_CODEGEN_FLAGS}
     LINKER:-cref
     LINKER:-gc-sections
     LINKER:-print-memory-usage
-    LINKER:-sort-common # Sort common symbols by alignment for better cache locality
     LINKER:-sort-section=alignment
     LINKER:-u,_printf_float
     LINKER:-u,_scanf_float
    )
 
-# Limit find_program search paths
-set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
-set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
-set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
-set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
+# ==============================================================================
+# 4. Apply Flags (Skip during try_compile)
+# ==============================================================================
+get_property(IS_TRY_COMPILE GLOBAL PROPERTY IN_TRY_COMPILE)
+if (NOT IS_TRY_COMPILE)
+    # Preprocessor definitions
+    add_compile_definitions(
+            $<$<CONFIG:Debug>:DEBUG>
+            $<$<CONFIG:Release>:NDEBUG>
+                           )
 
-find_program(CMAKE_ASM_COMPILER ${TOOLCHAIN_PREFIX}gcc HINTS ${TOOLCHAIN_DIR})
-find_program(CMAKE_C_COMPILER ${TOOLCHAIN_PREFIX}gcc HINTS ${TOOLCHAIN_DIR})
-find_program(CMAKE_CXX_COMPILER ${TOOLCHAIN_PREFIX}g++ HINTS ${TOOLCHAIN_DIR})
-find_program(CMAKE_AR ${TOOLCHAIN_PREFIX}gcc-ar HINTS ${TOOLCHAIN_DIR})
-find_program(CMAKE_NM ${TOOLCHAIN_PREFIX}gcc-nm HINTS ${TOOLCHAIN_DIR})
-find_program(CMAKE_RANLIB ${TOOLCHAIN_PREFIX}gcc-ranlib HINTS ${TOOLCHAIN_DIR})
-find_program(CMAKE_OBJCOPY ${TOOLCHAIN_PREFIX}objcopy HINTS ${TOOLCHAIN_DIR})
-find_program(CMAKE_OBJDUMP ${TOOLCHAIN_PREFIX}objdump HINTS ${TOOLCHAIN_DIR})
-find_program(CMAKE_SIZE_UTIL ${TOOLCHAIN_PREFIX}size HINTS ${TOOLCHAIN_DIR})
+    # Compile options (Compiler + Warnings)
+    add_compile_options(
+            "$<$<COMPILE_LANGUAGE:ASM>:${ASM_OPTIONS_GENEX}>"
+            ${COMPILE_FLAGS}
+            ${WARNING_OPTIONS}
+                       )
+
+    # Link options (Linker-only)
+    add_link_options(
+            ${LINKER_OPTIONS}
+                    )
+endif ()

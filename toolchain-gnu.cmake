@@ -1,58 +1,45 @@
 # ==============================================================================
 # 1. Toolchain Discovery & Binutils
 # ==============================================================================
-option(TOOLCHAIN_VER "GNU toolchain version (e.g. ${TOOLCHAIN_PREFIX}gcc-<ver>)" 16.2.1)
+option(TOOLCHAIN_VER "GNU toolchain version (e.g. <TOOLCHAIN_PREFIX>gcc-<ver>)" 16.2.1)
+option(TOOLCHAIN_RTOS "Target an RTOS (thread-safe statics, __cxa_atexit) instead of bare-metal" OFF)
 
-set(CMAKE_C_COMPILER_ID GNU)
-set(CMAKE_CXX_COMPILER_ID GNU)
+# Default to Release
+if (NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Choose the type of build." FORCE)
+endif ()
+
 set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
 
-if (WIN32)
-    set(UTIL_SEARCH_CMD where)
-elseif (UNIX OR APPLE)
-    set(UTIL_SEARCH_CMD which)
-endif ()
+# Ensure compiler identification and try_compile probes use the target MCU ABI
+string(JOIN " " _TARGET_INIT_FLAGS ${CPU_FLAGS} ${SPEC_FLAGS})
+set(CMAKE_C_FLAGS_INIT "${_TARGET_INIT_FLAGS}")
+set(CMAKE_CXX_FLAGS_INIT "${_TARGET_INIT_FLAGS}")
+set(CMAKE_ASM_FLAGS_INIT "${_TARGET_INIT_FLAGS}")
+unset(_TARGET_INIT_FLAGS)
 
-# Find toolchain paths in the system (versioned binary, fall back to unversioned)
-execute_process(COMMAND ${UTIL_SEARCH_CMD} ${TOOLCHAIN_PREFIX}gcc-${TOOLCHAIN_VER}
-                OUTPUT_VARIABLE BINUTILS_PATHS
-                RESULTS_VARIABLE ERROR_RESULT
-                ERROR_QUIET
-               )
-
-if (NOT ${ERROR_RESULT} EQUAL 0)
-    execute_process(COMMAND ${UTIL_SEARCH_CMD} ${TOOLCHAIN_PREFIX}gcc
-                    OUTPUT_VARIABLE BINUTILS_PATHS
-                    RESULTS_VARIABLE ERROR_RESULT
-                    ERROR_QUIET
-                   )
-endif ()
-
-# If not found, fail
-if (NOT ${ERROR_RESULT} EQUAL 0)
-    message(FATAL_ERROR "\nGNU Toolchain not found!\n")
-endif ()
-
-# Convert it to a list and get the first folder in case of multiple paths
-string(REPLACE "\n" ";" BINUTILS_PATHS_LIST ${BINUTILS_PATHS})
-list(GET BINUTILS_PATHS_LIST 0 TOOLCHAIN_DIR)
-cmake_path(REMOVE_FILENAME TOOLCHAIN_DIR OUTPUT_VARIABLE TOOLCHAIN_DIR)
-
-# Limit find_program search paths
+# Cross-compile: programs come from the host; libraries, headers and packages only from the root path
 set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
 set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
 set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
 set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
 
-find_program(CMAKE_C_COMPILER ${TOOLCHAIN_PREFIX}gcc HINTS ${TOOLCHAIN_DIR})
+find_program(TOOLCHAIN_VER_GCC
+             NAMES ${TOOLCHAIN_PREFIX}gcc-${TOOLCHAIN_VER}
+             NO_CACHE
+             REQUIRED
+            )
+cmake_path(GET TOOLCHAIN_VER_GCC PARENT_PATH TOOLCHAIN_DIR)
+
+find_program(CMAKE_C_COMPILER ${TOOLCHAIN_PREFIX}gcc HINTS ${TOOLCHAIN_DIR} NO_DEFAULT_PATH NO_CACHE REQUIRED)
 set(CMAKE_ASM_COMPILER ${CMAKE_C_COMPILER})
-find_program(CMAKE_CXX_COMPILER ${TOOLCHAIN_PREFIX}g++ HINTS ${TOOLCHAIN_DIR})
-find_program(CMAKE_AR ${TOOLCHAIN_PREFIX}gcc-ar HINTS ${TOOLCHAIN_DIR})
-find_program(CMAKE_NM ${TOOLCHAIN_PREFIX}gcc-nm HINTS ${TOOLCHAIN_DIR})
-find_program(CMAKE_RANLIB ${TOOLCHAIN_PREFIX}gcc-ranlib HINTS ${TOOLCHAIN_DIR})
-find_program(CMAKE_OBJCOPY ${TOOLCHAIN_PREFIX}objcopy HINTS ${TOOLCHAIN_DIR})
-find_program(CMAKE_OBJDUMP ${TOOLCHAIN_PREFIX}objdump HINTS ${TOOLCHAIN_DIR})
-find_program(CMAKE_SIZE_UTIL ${TOOLCHAIN_PREFIX}size HINTS ${TOOLCHAIN_DIR})
+find_program(CMAKE_CXX_COMPILER ${TOOLCHAIN_PREFIX}g++ HINTS ${TOOLCHAIN_DIR} NO_DEFAULT_PATH NO_CACHE REQUIRED)
+find_program(CMAKE_AR ${TOOLCHAIN_PREFIX}gcc-ar HINTS ${TOOLCHAIN_DIR} NO_DEFAULT_PATH NO_CACHE REQUIRED)
+find_program(CMAKE_NM ${TOOLCHAIN_PREFIX}gcc-nm HINTS ${TOOLCHAIN_DIR} NO_DEFAULT_PATH NO_CACHE REQUIRED)
+find_program(CMAKE_RANLIB ${TOOLCHAIN_PREFIX}gcc-ranlib HINTS ${TOOLCHAIN_DIR} NO_DEFAULT_PATH NO_CACHE REQUIRED)
+find_program(CMAKE_OBJCOPY ${TOOLCHAIN_PREFIX}objcopy HINTS ${TOOLCHAIN_DIR} NO_DEFAULT_PATH NO_CACHE REQUIRED)
+find_program(CMAKE_OBJDUMP ${TOOLCHAIN_PREFIX}objdump HINTS ${TOOLCHAIN_DIR} NO_DEFAULT_PATH NO_CACHE REQUIRED)
+find_program(CMAKE_SIZE_UTIL ${TOOLCHAIN_PREFIX}size HINTS ${TOOLCHAIN_DIR} NO_DEFAULT_PATH NO_CACHE REQUIRED)
 
 # ==============================================================================
 # 2. Language Standards & Default Flag Resets
@@ -90,7 +77,21 @@ set(ASM_OPTIONS
     -x
     assembler-with-cpp
    )
-pack_genex_list(ASM_OPTIONS_GENEX ${ASM_OPTIONS})
+
+# Assembler warning flags (preprocessor warnings + assembler warnings as errors)
+set(ASM_WARNING_OPTIONS
+    -Wall
+    -Wextra
+    -Werror
+    -Wbidi-chars=any
+    -Wdate-time
+    -Wmissing-include-dirs
+    -Wmultichar
+    -Wnormalized=nfc
+    -Wundef
+    -Wa,--fatal-warnings
+   )
+pack_genex_list(ASM_GENEX ${ASM_OPTIONS} ${ASM_WARNING_OPTIONS})
 
 # Debug-only shared flags
 set(DEBUG_CODEGEN_FLAGS
@@ -104,11 +105,14 @@ set(RELEASE_CODEGEN_FLAGS
     # Interprocedural optimisation (enhanced by LTO)
     -fipa-pta
     -fno-semantic-interposition
-    # Link time optimisation
+    # Link time optimisation. Serial on purpose: parallel LTO makes GCC spawn MSYS make, which
+    # intermittently fails on Windows, and it gives no speed-up on this project.
+    # A single partition avoids the "serial compilation of N LTRANS jobs" warning
     -fdevirtualize-at-ltrans
-    -flto=auto
+    -flto=1
+    -flto-partition=one
     -fuse-linker-plugin
-    # O3 optimisation flags that do not increase code size significantly
+    # Selected O3-level optimisation flags
     -fgcse-after-reload
     -fipa-cp-clone
     -floop-interchange
@@ -127,11 +131,10 @@ pack_genex_list(RELEASE_CODEGEN_GENEX ${RELEASE_CODEGEN_FLAGS})
 
 # Shared flags needed by both compiler and LTO linker
 set(SHARED_CODEGEN_FLAGS
-    ${CPU_FLAGS}
     ${DEBUG_INFO_FLAG}
-    ${SPEC_FLAGS}
     -fdata-sections
     -ffunction-sections
+    -fno-math-errno
     "$<$<CONFIG:Debug>:${DEBUG_CODEGEN_GENEX}>"
     "$<$<CONFIG:Release>:${RELEASE_CODEGEN_GENEX}>"
    )
@@ -144,44 +147,39 @@ pack_genex_list(C_COMPILE_GENEX ${C_COMPILE_FLAGS})
 
 # C-only Debug compile flags
 set(C_DEBUG_COMPILE_FLAGS
-    "-fanalyzer"
-    "-Wno-analyzer-out-of-bounds"
+    -fanalyzer
+    -Wno-analyzer-out-of-bounds
    )
 pack_genex_list(C_DEBUG_COMPILE_GENEX ${C_DEBUG_COMPILE_FLAGS})
 
 # C++ only compile flags
 set(CXX_COMPILE_FLAGS
     -fconcepts-diagnostics-depth=20
-    -fcoroutines
    )
 
-if (SPEC_FLAGS STREQUAL "--specs=nano.specs")
+# Bare-metal: no threads, no dynamic atexit handlers. An RTOS provides both, so it skips these
+if (NOT TOOLCHAIN_RTOS)
+    list(APPEND CXX_COMPILE_FLAGS -fno-threadsafe-statics -fno-use-cxa-atexit)
+endif ()
+
+if (SPEC_FLAGS MATCHES nano\\.specs)
     list(APPEND CXX_COMPILE_FLAGS -fno-rtti -fno-exceptions)
 else ()
     list(APPEND CXX_COMPILE_FLAGS -fexceptions)
 endif ()
 pack_genex_list(CXX_COMPILE_GENEX ${CXX_COMPILE_FLAGS})
 
-if (DEFINED PROJECT_NAME AND NOT PROJECT_NAME STREQUAL "")
-    set(MACRO_ROOT_NAME "${PROJECT_NAME}")
-else ()
-    cmake_path(GET CMAKE_SOURCE_DIR FILENAME MACRO_ROOT_NAME)
-endif ()
-
 # Compile flags
 set(COMPILE_FLAGS
     ${SHARED_CODEGEN_FLAGS}
-    # Canonicalize paths before applying prefix maps (resolves Windows slashes & '..')
-    -fcanon-prefix-map
-    # Make debug file paths relative in elf
-    -fdebug-prefix-map=${CMAKE_SOURCE_DIR}=.
-    # Add proj root for __FILE__ macro
-    -fmacro-prefix-map=${CMAKE_SOURCE_DIR}=${MACRO_ROOT_NAME}
-    -fmessage-length=0
-    -fstack-usage
     "$<$<COMPILE_LANGUAGE:C>:${C_COMPILE_GENEX}>"
     "$<$<AND:$<COMPILE_LANGUAGE:C>,$<CONFIG:Debug>>:${C_DEBUG_COMPILE_GENEX}>"
     "$<$<COMPILE_LANGUAGE:CXX>:${CXX_COMPILE_GENEX}>"
+    # Canonicalize paths before applying prefix maps (resolves Windows slashes & '..').
+    # The maps themselves are set in the project's CMakeLists.txt
+    -fcanon-prefix-map
+    -fmessage-length=0
+    "$<$<COMPILE_LANGUAGE:C,CXX>:-fstack-usage>"
    )
 
 # C-only warning flags
@@ -190,7 +188,6 @@ set(C_WARNING_OPTIONS
     -Winit-self
     -Wjump-misses-init
     -Wmissing-prototypes
-    -Wnarrowing
     -Wnested-externs
     -Wstrict-prototypes
     -Wunsuffixed-float-constants
@@ -230,8 +227,9 @@ set(CXX_WARNING_OPTIONS
     -Wsized-deallocation
     -Wstrict-null-sentinel
     -Wsubobject-linkage
+    -Wsuggest-final-methods
+    -Wsuggest-final-types
     -Wsuggest-override
-    -Wsynth
     -Wterminate
     -Wuseless-cast
     -Wvirtual-move-assign
@@ -242,6 +240,8 @@ pack_genex_list(CXX_WARNING_GENEX ${CXX_WARNING_OPTIONS})
 
 # arm-none-eabi-gcc -Q --help=warning
 set(WARNING_OPTIONS
+    "$<$<COMPILE_LANGUAGE:C>:${C_WARNING_GENEX}>"
+    "$<$<COMPILE_LANGUAGE:CXX>:${CXX_WARNING_GENEX}>"
     #-Waggregate-return
     -Wall
     -Walloc-zero
@@ -261,7 +261,7 @@ set(WARNING_OPTIONS
     -Wduplicated-cond
     -Werror
     -Wextra
-    #-Wfatal-errors
+    -Wfatal-errors
     -Wfloat-conversion
     -Wfloat-equal
     -Wformat=2
@@ -296,8 +296,6 @@ set(WARNING_OPTIONS
     -Wsuggest-attribute=malloc
     -Wsuggest-attribute=noreturn
     -Wsuggest-attribute=pure
-    -Wsuggest-final-methods
-    -Wsuggest-final-types
     -Wswitch-default
     -Wswitch-enum
     -Wtrampolines
@@ -309,15 +307,15 @@ set(WARNING_OPTIONS
     -Wvector-operation-performance
     -Wvla
     -Wwrite-strings
-    "$<$<COMPILE_LANGUAGE:C>:${C_WARNING_GENEX}>"
-    "$<$<COMPILE_LANGUAGE:CXX>:${CXX_WARNING_GENEX}>"
    )
+pack_genex_list(WARNING_GENEX ${WARNING_OPTIONS})
 
 # Link options (Shared + Linker-only)
 set(LINKER_OPTIONS
     ${SHARED_CODEGEN_FLAGS}
     LINKER:-cref
     LINKER:-gc-sections
+    LINKER:-Map=$<TARGET_FILE_DIR:$<TARGET_PROPERTY:NAME>>/$<TARGET_FILE_BASE_NAME:$<TARGET_PROPERTY:NAME>>.map
     LINKER:-print-memory-usage
     LINKER:-sort-section=alignment
     LINKER:-u,_printf_float
@@ -337,12 +335,12 @@ if (NOT IS_TRY_COMPILE)
 
     # Compile options (Compiler + Warnings)
     add_compile_options(
-            "$<$<COMPILE_LANGUAGE:ASM>:${ASM_OPTIONS_GENEX}>"
             ${COMPILE_FLAGS}
-            ${WARNING_OPTIONS}
+            "$<$<COMPILE_LANGUAGE:C,CXX>:${WARNING_GENEX}>"
+            "$<$<COMPILE_LANGUAGE:ASM>:${ASM_GENEX}>"
                        )
 
-    # Link options (Linker-only)
+    # Link options (Shared codegen + linker-only)
     add_link_options(
             ${LINKER_OPTIONS}
                     )

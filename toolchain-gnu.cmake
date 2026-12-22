@@ -1,8 +1,11 @@
 # ==============================================================================
 # 1. Toolchain Discovery & Binutils
 # ==============================================================================
-option(TOOLCHAIN_VER "GNU toolchain version (e.g. <TOOLCHAIN_PREFIX>gcc-<ver>)" 16.2.1)
 option(TOOLCHAIN_RTOS "Target an RTOS (thread-safe statics, __cxa_atexit) instead of bare-metal" OFF)
+
+if (NOT DEFINED TOOLCHAIN_VER)
+    set(TOOLCHAIN_VER 16.2.1 CACHE STRING "GNU toolchain version (e.g. <TOOLCHAIN_PREFIX>gcc-<ver>)")
+endif ()
 
 # Default to Release
 if (NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
